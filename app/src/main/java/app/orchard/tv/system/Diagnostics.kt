@@ -18,8 +18,11 @@ import app.orchard.tv.BuildConfig
 import app.orchard.tv.guard.GuardSetup
 import app.orchard.tv.guard.HomeGuardService
 import app.orchard.tv.settings.AerialSettings
+import app.orchard.tv.update.Updates
 import app.orchard.tv.wallpaper.PhoneServer
 import app.orchard.tv.wallpaper.Wallpapers
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * What a maintainer without the reporter's TV needs to adapt Aerial to it, as Markdown to paste
@@ -63,11 +66,7 @@ object Diagnostics {
         // The compiled code beside the APK: a few hundred KB when only verified (interpreted), several
         // MB when compiled (TCL MT5879, Android 11, "speed": the profile state is not readable there).
         // The oat folder cannot be listed by the app, only opened by name.
-        val oat = runCatching {
-            val dir = java.io.File(java.io.File(context.applicationInfo.sourceDir).parentFile, "oat")
-            listOf("arm", "arm64", "x86", "x86_64").map { java.io.File(dir, "$it/base.odex") }
-                .firstOrNull { it.exists() }?.let { it.length() / 1024 }
-        }.getOrNull()
+        val oat = app.orchard.tv.update.SelfCompile.odexBytes(context)?.div(1024)
         return "$profile; odex ${oat?.let { "$it KB" } ?: "-"}"
     }
 
@@ -85,6 +84,7 @@ object Diagnostics {
             .forEach { key -> prop(key)?.takeIf { it.isNotEmpty() }?.let { appendLine("  $key = $it") } }
         appendLine("Screen      ${screen(context)}")
         appendLine("Memory      ${memory(context)}")
+        appendLine("Output      ${OutputDevice.describe(context)}")
         appendLine("Network     ${SystemProbe.network(context).kind}")
         appendLine("```")
 
@@ -112,21 +112,51 @@ object Diagnostics {
             " WRITE_SETTINGS=${Build.VERSION.SDK_INT < 23 || Settings.System.canWrite(context)}" +
             " install=${Build.VERSION.SDK_INT < 26 || pm.canRequestPackageInstalls()}" +
             " location=${granted(context, Manifest.permission.ACCESS_FINE_LOCATION)}" +
-            " usage=${HomeGuardService.usageStatsAllowed(context)}")
-        appendLine("ADB         adb_enabled=${global(context, Settings.Global.ADB_ENABLED)} keep_adb=${GuardSetup.keepAdb(context)} guard_off_in_standby=${GuardSetup.offInStandby(context)}")
+            " usage=${HomeGuardService.usageStatsAllowed(context)}" + restrictedSettings(context))
+        // Home Guard on with the two grants it falls back on gone looked healthy everywhere but in
+        // the two flags above, which nobody read (NVIDIA SHIELD, issue #1799): say it plainly.
+        if (accessibility?.contains("${context.packageName}/") == true) {
+            val missing = listOfNotNull(
+                "usage stats".takeUnless { HomeGuardService.usageStatsAllowed(context) },
+                "notification listener".takeUnless { NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName) },
+            )
+            if (missing.isNotEmpty()) appendLine("  Home Guard lacks: ${missing.joinToString()}; the install command's repair (or a new install) grants them again")
+        }
+        appendLine("ADB         adb_enabled=${global(context, Settings.Global.ADB_ENABLED)} keep_adb=${GuardSetup.keepAdb(context)}${GuardSetup.keepAdbNote(context)} guard_off_in_standby=${GuardSetup.offInStandby(context)}" +
+            (GuardSetup.keepAdbEnded(context)?.let { " keep_adb_ended=($it)" } ?: ""))
         appendLine("Screensaver enabled=${secure(context, "screensaver_enabled")} components=${secure(context, "screensaver_components")} Aerial's=${Wallpapers.screensaver}")
-        appendLine("Sounds      sound_effects_enabled=${system(context, Settings.System.SOUND_EFFECTS_ENABLED)}")
+        // TCL's "open at power-on", which install.sh sets and Aerial cannot write back itself (a
+        // private system setting): whether an update left it, for a report like issue #1781's.
+        val bootApp = system(context, "boot_app_componentname")
+        val bootKept = global(context, "aerial_boot_app_componentname")
+        if (bootApp != null || bootKept != null) {
+            appendLine("Boot app    boot_app_mode=${system(context, "boot_app_mode")} boot_app_componentname=$bootApp; install.sh kept ${bootKept ?: "-"}")
+        }
+        appendLine("Sounds     sound_effects_enabled=${system(context, Settings.System.SOUND_EFFECTS_ENABLED)}")
         appendLine("Effects     ${AerialSettings.effects.key}, lite=${AerialSettings.lite}; ${DeviceClass.describe(context)}")
-        appendLine("Compiled    ${compiled(context)}")
+        appendLine("Compiled    ${compiled(context)}; self compile ${app.orchard.tv.update.SelfCompile.diagnostics(context)}")
         appendLine("Frames      ${FrameStats.summary()}")
-        appendLine("Settings    focus=${AerialSettings.focusStyle.key} one_row=${AerialSettings.oneRowHome} peek=${AerialSettings.peekNextRow} names=${AerialSettings.showAllNames} boot_source=${AerialSettings.bootSource != null} boot_app=${AerialSettings.bootApp}")
+        appendLine("Settings    focus=${AerialSettings.focusStyle.key} one_row=${AerialSettings.oneRowHome} columns=${AerialSettings.homeColumns} peek=${AerialSettings.peekNextRow} names=${AerialSettings.showAllNames} plate=${AerialSettings.homePlate} boot_source=${AerialSettings.bootSource != null} boot_app=${AerialSettings.bootApp}")
+        appendLine("            clock_hours=${AerialSettings.clockHours.key} home_locked=${AerialSettings.homeLocked} photo_minutes=${AerialSettings.photoMinutes} cec_switch=${AerialSettings.cecSwitch} hidden_sources=${AerialSettings.hiddenSources.size} volume_external=${SystemProbe.volume(context).external}")
+        runCatching { app.orchard.tv.wallpaper.AerialStream.usage(context) }.getOrNull()?.let { (used, limit) ->
+            appendLine("Aerials     quality=${AerialSettings.aerialQuality.key} films=${app.orchard.tv.wallpaper.AerialSet.films(context).joinToString(",") { it.id.take(8) }} cache=${used / 1_048_576}/${limit / 1_048_576} MB")
+        }
+        appendLine("            wallpaper=${app.orchard.tv.wallpaper.Wallpapers.selectedId.substringBefore('/')} always_moves=${AerialSettings.wallpaperAlwaysMoves} quality=${AerialSettings.aerialQuality.key} weather=${AerialSettings.showWeather} saver_clock=${AerialSettings.screensaverClock} saver_caption=${AerialSettings.screensaverCaption}")
+        runCatching { app.orchard.tv.ui.home.filmGlassReport(context) }.getOrNull()?.let { appendLine("            film glass $it") }
+        runCatching { app.orchard.tv.weather.Weather.diagnostics() }.getOrNull()?.let { appendLine("Weather     $it") }
+        appendLine("```")
+
+        appendLine()
+        appendLine("**Update check**")
+        appendLine("```")
+        appendLine(Updates.diagnostics())
         appendLine("```")
 
         appendLine()
         appendLine("**Brightness**")
         appendLine("```")
         appendLine("Aerial can set it: ${Brightness.level(context) != null}")
-        appendLine("  global picture_backlight=${global(context, "picture_backlight")}  system screen_brightness=${system(context, Settings.System.SCREEN_BRIGHTNESS)} mode=${system(context, Settings.System.SCREEN_BRIGHTNESS_MODE)}")
+        appendLine("  global picture_backlight=${global(context, "picture_backlight")} xiaomi_picture_backlight=${global(context, "xiaomi_picture_backlight")}  system screen_brightness=${system(context, Settings.System.SCREEN_BRIGHTNESS)} mode=${system(context, Settings.System.SCREEN_BRIGHTNESS_MODE)}")
         appendLine("```")
 
         appendLine()
@@ -134,8 +164,24 @@ object Diagnostics {
         appendLine("```")
         inputs(context).forEach { appendLine(it) }
         SystemProbe.sources(context).forEach { s ->
-            appendLine("  shown: ${s.label} [${s.kind}] connected=${s.connected} -> ${s.intent.component?.flattenToShortString() ?: s.intent.data}")
+            appendLine("  shown: ${s.label} [${s.kind}] connected=${s.connected} -> ${s.intent.component?.flattenToShortString() ?: s.intent.data}" +
+                (s.xiaomiInput?.let { " input=$it" } ?: "") + " id=${s.id}")
         }
+        if (Build.MANUFACTURER.equals("xiaomi", ignoreCase = true)) {
+            appendLine("  hdmiN_order: " + (1..4).joinToString(" ") { "$it=${SystemProbe.xiaomiHdmiOrder(it)}" })
+        }
+        // Only whether it loads: asking it connects to the TV's HAL (ConfigReceiver droidlogic_probe).
+        if (DroidlogicTvControl.present()) appendLine("  droidlogic TvControlManager on the class path")
+        appendLine("```")
+
+        // What a maintainer copies into devices.json, as it is on this TV.
+        appendLine()
+        appendLine("**Device profile** (${DeviceProfile.origin(context)})")
+        appendLine("```json")
+        appendLine(JSONObject().put("models", JSONArray(listOf(Build.MODEL))).apply {
+            val profile = DeviceProfile.current(context).toJson()
+            profile.keys().forEach { put(it, profile.get(it)) }
+        }.toString())
         appendLine("```")
 
         appendLine()
@@ -188,7 +234,10 @@ object Diagnostics {
         val display = context.getSystemService<WindowManager>()?.defaultDisplay ?: return "-"
         val m = DisplayMetrics().also { display.getRealMetrics(it) }
         val modes = if (Build.VERSION.SDK_INT >= 23) display.supportedModes.joinToString { "${it.physicalWidth}x${it.physicalHeight}@${"%.0f".format(it.refreshRate)}" } else "-"
-        return "${m.widthPixels}x${m.heightPixels} ${m.densityDpi}dpi ${"%.0f".format(display.refreshRate)}Hz; modes $modes"
+        // The window can be turned where the display reads landscape: a box set to portrait (#1416).
+        val win = context.resources.displayMetrics
+        return "${m.widthPixels}x${m.heightPixels} ${m.densityDpi}dpi ${"%.0f".format(display.refreshRate)}Hz; modes $modes\n" +
+            "            window ${win.widthPixels}x${win.heightPixels}, pictures ${Wallpapers.screenW}x${Wallpapers.screenH}"
     }
 
     private fun memory(context: Context): String {
@@ -202,6 +251,19 @@ object Diagnostics {
         if (Build.VERSION.SDK_INT >= 30) context.packageManager.getInstallSourceInfo(context.packageName).installingPackageName
         else context.packageManager.getInstallerPackageName(context.packageName)
     }.getOrNull()
+
+    /**
+     * Android 13+: where Android says the APK came from. 3 is a local file (a USB stick, a file
+     * manager, Aerial's own update before 1.63): such an app gets ACCESS_RESTRICTED_SETTINGS denied
+     * and may not switch its accessibility service on, and Home Guard kept going off on two Android 14
+     * TVs installed that way (issues #811 #829); install.sh allows it. An app cannot read that op
+     * itself (it came out unknown on Xiaomi MiTV-MFTR0), so `adb shell appops get` tells.
+     */
+    private fun restrictedSettings(context: Context): String {
+        if (Build.VERSION.SDK_INT < 33) return ""
+        val source = runCatching { context.packageManager.getInstallSourceInfo(context.packageName).packageSource }.getOrNull()
+        return " package_source=${source ?: "unknown"}"
+    }
 
     private fun granted(context: Context, permission: String) =
         ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED

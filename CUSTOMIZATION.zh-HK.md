@@ -1,52 +1,52 @@
-# Aerial 1.48 — Android 9–14 / 繁體中文（香港／粵語）定製
+# Aerial v2.39 — 正體中文／粵語 + 原生 HOME 定製版
 
-此定製功能位於 `feature/tvos-hant-android9-14`，原來的 `main` 不會自動改動。Fork 遵守上游 [MIT LICENSE](LICENSE)；Apple 航拍片源另有權利限制，**影片沒有打包到 APK**。
+分支：`feature/tvos-hant-nativehome-v2.39`。以 [上游 Aerial v2.39](https://github.com/pengchujin/aerial-tv/releases/tag/v2.39) 為基礎；舊版 v1.48 分支保留原狀作回退。
 
-## 目前已包含
+## 自動語言識別
 
-- 以原作者 Aerial 1.48 為基礎：玻璃底板、App 網格、長按 OK 管理、資料夾、隱藏及卸載入口、小米已知系統 App、控制中心、Bing／14 張壁紙、航拍／相片／時鐘／自選 MP4 屏保和個性化選項
-- Aerial 1.48 手機頁：TV 相同的五列網格、拖動排序、App 改名／改圖示、資料夾、隱藏／還原、HDMI 圖示與手動名稱
-- 新增 Android 正體中文語言資源：香港 `zh-HK`、澳門 `zh-MO`、臺灣 `zh-TW`、一般 `zh-Hant`，以及粵語 `yue-Hant-HK`。香港版主要使用繁體書面語，重點操作提示加少量廣東話措辭。
-- 手機頁按 **手機瀏覽器的系統首選語言** 自動匹配上述區域，也可在「更多」手動選擇。TV 本身依 **電視 Android 系統語言** 選擇 Android 字串。
-- 首次使用時預設：單排玻璃底板、第二排不偷看、右上角大時鐘、清晰高對比焦點。**已有用戶個人設定不會被覆蓋。**
-- HDMI 若透過 Android TV Input Framework 的 CEC 子輸入回報例如 Apple TV、PS5、Switch 或 Xbox 名稱，會嘗試自動選對應 Logo。**缺少 CEC 裝置名稱時不能準確識別，不會僅憑 HDMI 埠猜測**；仍可在手機上手動選圖及改名。
+CI 編譯前用 OpenCC 產生完整 Android 字串資源：
+- `zh-CN`、`zh-Hans` → 上游簡體中文；
+- `zh-HK`、`zh-MO`、`zh-Hant-HK` → 香港／澳門正體中文，主要介面使用部分粵語措辭；
+- `yue`、`yue-Hant`、`yue-Hant-HK` → 粵語正體中文；
+- `zh-TW`、`zh-Hant-TW` → 台灣正體中文；
+- `zh-Hant` → 一般正體中文；
+- 其他系統語言 → 上游字串資源與 Android 預設回退。
 
-## Android 9–14
+手機 QR 網頁自動按**手機瀏覽器**語言選擇，支援香港、澳門、台灣及正體中文；如手動選過語言，儲存的選擇優先。可用 `?lang=zh-HK` 測試香港繁體。手機語言不由電視強行覆蓋。
 
-原項目 `minSdk=21`、`targetSdk=34`、`compileSdk=36`，可覆蓋 Android 9 API28 至 Android 14 API34。Actions 對 API28／30／34 運行模擬器煙霧測試，其他版本未逐一做真機驗證；尤其 HDMI、背光、Dolby Vision 必須由特定電視及固件支持。
+CI：`pip install opencc-python-reimplemented==0.1.7` 及 `python3 tools/generate_hant.py`。翻譯生成不會自動提交至 Repo。
 
-## GitHub Actions / APK
+## 原生 HOME 模式，毋須無障礙服務
 
-進入 [Aerial 定製 Actions](https://github.com/Kevinleung1212/aerial-tv/actions/workflows/aerial-custom-android9-14.yml)，在成功的 workflow run 頁面底部 **Artifacts** 下載 `Aerial-v1.48-Android9-14-...`。
+使用 **standard APK**（包含 `ACTION_MAIN` + `CATEGORY_HOME` + `CATEGORY_DEFAULT`）。舊版及新版 Aerial 同一包名 `app.orchard.tv`，必須使用相同簽章先可以覆蓋安裝。
 
-第一次使用沒有指定金鑰時產出的會是 **PREVIEW-DebugKey**（測試 APK），**每次 GitHub Runner 的 debug 金鑰未必相同，不能依賴直接覆蓋升級**。正式固定簽章請用自己保存的 PKCS12 keystore，並在本 Fork 的 Settings → Secrets and variables → Actions 填入：
-- `AERIAL_KEYSTORE_B64`：完整 keystore 檔案 Base64
-- `AERIAL_STORE_PASSWORD`：keystore 密碼
-- `AERIAL_KEY_ALIAS`：Alias
-- `AERIAL_KEY_PASSWORD`：key 密碼
-
-上游包名仍是 `app.orchard.tv`。如電視已安裝另一證書簽署的 Aerial，Android 將拒絕原位更新；先備份 App 私人設定資料，不要直接卸載重要數據。切勿在 GitHub 提交私鑰檔或密碼。
-
-## Windows 10 / Android TV 真機檢查
-
-1. 在電視設定開啟 ADB 開發者選項，Windows 安裝 Google 官方 Platform-Tools。
-2. 成功編譯後下載 APK，解壓，從本分支下載 `tools/Test-Aerial-TV.ps1`。
-3. PowerShell 在工具檔所在目錄執行：
+Windows **PowerShell**（不是 CMD）執行：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\Test-Aerial-TV.ps1 -TvIp 192.168.1.80 -ApkPath .\app-standard-release.apk -Install
+.\tools\NativeHome-Aerial.ps1 -Mode Inspect
+.\tools\NativeHome-Aerial.ps1 -Mode SetNativeHome
 ```
 
-`192.168.1.80` 只是一個示例，換成你電視實際 LAN IP。也可省略 `-TvIp` 使用 USB ADB。腳本只核對 API 28–34、可選安裝、啟動 Launcher、生成診斷；**不會禁用原生桌面、修改電視系統設定或授權特權**。
+上述設定 Android HOME Role 和 Preferred Activity，不會自動啟用無障礙服務。若系統仍導向 LauncherX，**只在已有可用的 ADB 回退方式、並由使用者主動選擇**的情況下試：
 
-手動檢查：玻璃 Dock、全部 App 列表、長按 OK / Menu、文件夾與隱藏、主畫面上鍵→控制中心、HDMI 切換、音量與亮度、手機掃碼拖動排序、粵語 UI、10 秒航拍背景、屏保（4K/DV 能力）、待機喚醒與切換回原生桌面。要驗證 Google TV 9／11／14，需在對應真機上測試，模擬器無法取代。
+```powershell
+.\tools\NativeHome-Aerial.ps1 -Mode SetNativeHome -DisableLauncherX
+```
 
-## v1.48 與自動更新控制（2026-10-25）
+如果 ADB 走 Wi-Fi，腳本預設阻止停用 LauncherX，因為連線可能因系統變動而中斷。已驗證可以回復時才額外加 `-AllowWirelessAdb`。腳本會先在 Windows 桌面備份 HOME Role、Preferred Activities 和被停用套件；**絕不停用 `com.google.android.tungsten.setupwraith`**，也不授權 `WRITE_SECURE_SETTINGS`、不寫 Accessibility 清單。
 
-此分支現以 Aerial v1.48 (commit `cc4c62297cf2c9d4db4f465eaf48f7056809b35e`) 為基礎，保留粵語/正體中文、手機設定頁和原有布局偏好。上游 MIT LICENSE 保留不變。
+如要回復原生 Google TV：
 
-**已在 `Updates.kt` 禁用內建 APK 更新**：啟動不讀取舊版本通知、`checkIfStale` 不呼叫上游版本網址、`canInstall` 一律拒絕、`install` 不下載 APK 或開啟安裝器；需要更新時只可手動安裝本定製分支 GitHub Actions 產生的 APK。GitHub Actions 已改成唯讀權限，編譯時不再自動推送翻譯檔。
+```powershell
+.\tools\NativeHome-Aerial.ps1 -Mode RestoreGoogleTV
+```
 
-手機掃 QR Code 的排序、資料夾、隱藏 App 以 `SharedPreferences("layout")` 儲存；壁紙、屏保、個人化及自訂圖示也儲存於 App 私人資料夾。正常重啟或同簽章升級會保留，但清除 App 資料或解除安裝會遺失。上一版的 `PREVIEW-DebugKey` 與新版簽章可能不同，不能保證直接升級。建議配置 AERIAL_* 四項固定簽章 Secrets 並備份原來簽章／設定，切勿為測試而直接卸載現有 App。
+緊急恢復 LauncherX：`adb shell pm enable --user 0 com.google.android.apps.tv.launcherx`。若 ADB 已失效，命令不能保證回復；未確認可靠回退方式前不應停用 LauncherX。
 
-模擬器 Android 9／11／14 煙霧測試不是電視硬體驗證，HDMI 與 Dolby Vision 仍須真機測試。
+**成功設為 Role Holder 不代表實體 HOME 鍵已生效。** 檢查 `resolve-activity` 以及實體遙控器 HOME、冷啟動、待機／喚醒、HDMI-CEC 和系統設定。MOKA R6G／RTD6748／Android 11 需要真機實測。現有 Home Guard 原始碼保留供上游兼容，但此部署流程**不使用它**。
+
+## 建置及已知限制
+
+GitHub Actions：`.github/workflows/aerial-custom-android9-14.yml`；目標 Android 9／11／14 模擬器和 APK。使用四個 `AERIAL_*` Secrets 保存固定簽章；沒有 Secrets 時產出的 PREVIEW DebugKey 不保證可原位更新。
+
+定製版停用上游 App 內更新檢查與安裝，避免不同簽章官方 APK 覆蓋。原本 v1.48 的手機定製／UI 細節未保證逐行移植到 v2.39；大型上游改版需要額外回歸測試。HDMI 裝置名稱推測保留舊版 Apple TV、PlayStation 等規則。

@@ -52,11 +52,7 @@ enum class SourceDevice(val key: String, @StringRes val label: Int, val top: Int
     companion object {
         fun of(key: String?) = entries.firstOrNull { it.key == key }
 
-        /**
-         * Infer a device type only from a non-generic HDMI-CEC product name.
-         * Firmware that exposes HDMI 1 or "Playback 1" cannot reliably identify the device.
-         * An explicit choice in SourceLooks always wins.
-         */
+        /** Optional detection of recognisable HDMI-CEC product names. */
         fun fromCecName(deviceName: String?): SourceDevice? {
             val n = deviceName?.trim()?.lowercase(java.util.Locale.ROOT) ?: return null
             if (n.isBlank()) return null

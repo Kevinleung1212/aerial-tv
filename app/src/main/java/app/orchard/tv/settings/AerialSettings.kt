@@ -2,11 +2,13 @@ package app.orchard.tv.settings
 
 import android.content.Context
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.edit
 import android.os.SystemClock
 import android.provider.Settings
+import app.orchard.tv.apps.IconLibrary
 import app.orchard.tv.guard.GuardSetup
 import app.orchard.tv.system.DeviceClass
 import app.orchard.tv.wallpaper.AerialQuality
@@ -42,9 +44,9 @@ enum class UiSounds(val key: String) {
 /**
  * How much of the interface's light and motion to draw. Full is the glass panels, a focused tile's
  * sheen, parallax and shadow, and the panel's highest refresh rate. Lite draws the panels in plain
- * dark glass (no offscreen layer per frame), a focused tile without sheen, parallax or shadow, and
- * stays at 60 Hz: for TVs whose GPU cannot keep up (issues #232, #354). Auto is Lite on a low-end
- * TV (DeviceClass) and Full elsewhere.
+ * dark glass (no offscreen layer per frame), a focused tile without sheen, parallax or shadow,
+ * skips the photo screensaver's continuous Ken Burns motion, and stays at 60 Hz: for TVs whose GPU
+ * cannot keep up (issues #232, #354). Auto is Lite on a low-end TV (DeviceClass) and Full elsewhere.
  */
 enum class Effects(val key: String) {
     Auto("auto"), Full("full"), Lite("lite");
@@ -54,14 +56,42 @@ enum class Effects(val key: String) {
     }
 }
 
+/**
+ * 24- or 12-hour time. System follows the TV's own setting, and 24 hours where the TV has none: an
+ * unset setting means the locale's habit, and zh_CN's is 12-hour, which TV clocks here never show
+ * (TCL 65S515D, issue #15).
+ */
+enum class ClockHours(val key: String) {
+    System("system"), H24("24"), H12("12");
+
+    companion object {
+        fun of(key: String?) = entries.firstOrNull { it.key == key } ?: System
+    }
+}
+
 /** Aerial's own preferences. Compose state, written on the main thread only. */
 object AerialSettings {
     private const val PREFS = "settings"
     private var started = false
     private lateinit var app: Context
 
-    var focusStyle by mutableStateOf(FocusStyle.HighContrast); private set
+    private var chosenFocusStyle by mutableStateOf(FocusStyle.HighContrast)
 
+    /** The style chosen; always the white frame in Elders mode (Restricted), where it is easiest to see (#969). */
+    val focusStyle: FocusStyle get() = if (Restricted.active && Restricted.kind == RestrictedKind.Elders) FocusStyle.HighContrast else chosenFocusStyle
+
+
+    /**
+     * TV inputs the owner took out of the inputs list, by id: ports the firmware lists but the TV
+     * does not have (TCL 75V2 lists four HDMI for its two, issue #279), or never uses (#744).
+     */
+    var hiddenSources by mutableStateOf<Set<String>>(emptySet()); private set
+
+    /**
+     * Switch to an input when the device on it switches itself on over HDMI-CEC (CecSwitch, issue
+     * #1020). Off unless chosen: a console waking should not take the TV from everyone.
+     */
+    var cecSwitch by mutableStateOf(false); private set
 
     /** TV inputs pinned to Home as tiles, by TvInputInfo id. */
     var pinnedSources by mutableStateOf<Set<String>>(emptySet()); private set
@@ -84,30 +114,89 @@ object AerialSettings {
      */
     var oneRowHome by mutableStateOf(true); private set
 
+    /**
+     * Apps a row on Home: [HOME_COLUMNS], five by default as Aerial always had, six as tvOS 26 lays
+     * them out, four for bigger tiles from the sofa. Folders follow it.
+     */
+    private var chosenColumns by mutableIntStateOf(DEFAULT_HOME_COLUMNS)
+
+    /** The number chosen; [Restricted.COLUMNS] in Kids and Elders mode, for bigger tiles from the sofa. */
+    val homeColumns: Int get() = if (Restricted.active) Restricted.COLUMNS else chosenColumns
+
+    /**
+     * Home shows only its first this many tiles, for trying a nearly empty Home on a TV that has
+     * many apps (ConfigReceiver preview_apps). Kept in memory only: nothing is hidden or moved,
+     * and the next start, or 0, shows them all again.
+     */
+    var previewApps by mutableIntStateOf(0)
+
     /** In one-row mode, the top of the second row peeking under the first; off hides it until you go down. */
-    var peekNextRow by mutableStateOf(false); private set
+    var peekNextRow by mutableStateOf(true); private set
 
     /** Interface sounds (system/Sounds), as tvOS plays them on every press. */
     var uiSounds by mutableStateOf(UiSounds.Tv); private set
+
+    const val DAY_MINUTES = 1440
+    /** The choices for [photoMinutes]: a day, an hour, 15, 5 and 1 minutes. */
+    val PHOTO_MINUTES = listOf(DAY_MINUTES, 60, 15, 5, 1)
+
+    /**
+     * Home's apps stay where they are: holding OK or Menu on one opens no menu, so nothing gets
+     * moved, hidden, put in a folder or uninstalled by a stray press (issues #717 #1013 #1106).
+     * Unlocking asks for the parental PIN when one is set.
+     */
+    var homeLocked by mutableStateOf(false); private set
 
     /** The Liquid Glass plate under the top row; some prefer the apps straight on the wallpaper (#151). */
     var homePlate by mutableStateOf(true); private set
 
     /** The clock, with the date and weather, in the top right instead of the top left. */
-    var clockRight by mutableStateOf(true); private set
+    var clockRight by mutableStateOf(false); private set
 
     /** The date and weather over a big clock above the top row, instead of one small line in the corner. */
-    var largeClock by mutableStateOf(true); private set
+    var largeClock by mutableStateOf(false); private set
+
+    /**
+     * How often "My Photos, in turn" moves to the next photo, in minutes; a day (1440) unless the
+     * owner chose shorter, for a home that wants Home to be a slideshow (issue #1314).
+     */
+    var photoMinutes by mutableIntStateOf(DAY_MINUTES); private set
+
+    /** 24- or 12-hour time, or as the TV is set (issues #1324 #1044). */
+    var clockHours by mutableStateOf(ClockHours.System); private set
+
+    /**
+     * The moving wallpaper (aerial films, the owner's own videos) plays on the top row whatever the
+     * keys do, under a little shade, rather than only once Home has sat still (issues #360, #456).
+     * The grid below and panels still stop it: they cover it.
+     */
+    var wallpaperAlwaysMoves by mutableStateOf(false); private set
+
+    /** The weather beside the clock; off for those who want the time alone (issue #472). */
+    var showWeather by mutableStateOf(true); private set
+
+    /**
+     * The time over Aerial's aerial and photo screensavers (issue #240: TCL's firmware puts its own
+     * clock over the system screensaver). The clock screensaver is the clock and keeps it.
+     */
+    var screensaverClock by mutableStateOf(true); private set
+
+    /** The place name (or the daily picture's title) bottom left over the aerial and photo screensavers. */
+    var screensaverCaption by mutableStateOf(true); private set
 
     /** Every app's name under its tile, not only the focused one's (issue #28), the top row's on the glass plate too. */
-    var showAllNames by mutableStateOf(false); private set
+    private var chosenAllNames by mutableStateOf(false)
+
+    /** As chosen; always every name in Elders mode (Restricted). */
+    val showAllNames: Boolean get() = chosenAllNames || (Restricted.active && Restricted.kind == RestrictedKind.Elders)
 
     /** Back on Home's top row starts the screensaver, as on tvOS; off for homes where it gets pressed by accident (issue #94). */
     var backStartsScreensaver by mutableStateOf(true); private set
 
     /**
      * Parental PIN (issue #10): asked before TV settings open and before hidden apps come back.
-     * Kept as a SHA-256 hash. One right entry holds for a while, until Home is pressed.
+     * Kept as a SHA-256 hash. One right entry holds for a while, until Home is pressed, Aerial
+     * leaves the screen or the screensaver starts.
      */
     var pinSet by mutableStateOf(false); private set
 
@@ -143,24 +232,37 @@ object AerialSettings {
     val lite: Boolean get() = effects == Effects.Lite || (effects == Effects.Auto && lowEnd)
     private const val DEFAULT_SCREENSAVER_MINUTES = 5
 
+    val HOME_COLUMNS = 4..6
+    private const val DEFAULT_HOME_COLUMNS = 5
+
     fun init(context: Context) {
         if (started) return
         started = true
         app = context.applicationContext
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        focusStyle = FocusStyle.of(prefs.getString("focus_style", null))
+        chosenFocusStyle = FocusStyle.of(prefs.getString("focus_style", null))
         pinnedSources = prefs.getStringSet("pinned_sources", null)?.toSet() ?: emptySet()
+        hiddenSources = prefs.getStringSet("hidden_sources", null)?.toSet() ?: emptySet()
+        cecSwitch = prefs.getBoolean("cec_switch", false)
         bootSource = prefs.getString("boot_source", null)
         bootApp = prefs.getString("boot_app", null)
         pinHash = prefs.getString("pin_hash", null)
         pinSet = pinHash != null
         pinArrows = prefs.getBoolean("pin_arrows", false)
         oneRowHome = prefs.getBoolean("one_row_home", true)
-        peekNextRow = prefs.getBoolean("peek_next_row", false)
-        clockRight = prefs.getBoolean("clock_right", true)
-        largeClock = prefs.getBoolean("large_clock", true)
+        peekNextRow = prefs.getBoolean("peek_next_row", true)
+        chosenColumns = prefs.getInt("home_columns", DEFAULT_HOME_COLUMNS).takeIf { it in HOME_COLUMNS } ?: DEFAULT_HOME_COLUMNS
+        clockRight = prefs.getBoolean("clock_right", false)
+        largeClock = prefs.getBoolean("large_clock", false)
+        clockHours = ClockHours.of(prefs.getString("clock_hours", null))
+        homeLocked = prefs.getBoolean("home_locked", false)
+        photoMinutes = prefs.getInt("photo_minutes", DAY_MINUTES).takeIf { it in PHOTO_MINUTES } ?: DAY_MINUTES
         homePlate = prefs.getBoolean("home_plate", true)
-        showAllNames = prefs.getBoolean("show_all_names", false)
+        chosenAllNames = prefs.getBoolean("show_all_names", false)
+        wallpaperAlwaysMoves = prefs.getBoolean("wallpaper_always_moves", false)
+        showWeather = prefs.getBoolean("show_weather", true)
+        screensaverClock = prefs.getBoolean("screensaver_clock", true)
+        screensaverCaption = prefs.getBoolean("screensaver_caption", true)
         // Before 1.28 this was on or off; on meant whichever sounds Aerial played.
         uiSounds = UiSounds.of(prefs.getString("ui_sounds_kind", null)) ?: when {
             !prefs.getBoolean("ui_sounds", true) -> UiSounds.Off
@@ -199,12 +301,17 @@ object AerialSettings {
 
     fun relock() { unlockedUntil = 0L }
 
+    /** Whether [pin] is the PIN, without unlocking anything: for leaving Kids mode and its time limits. */
+    fun pinMatches(pin: String): Boolean = pinHash != null && hash(pin) == pinHash
+
     /** Sets the PIN, digits or [arrows] (U, D, L, R), or turns it off with null. */
     fun choosePin(pin: String?, arrows: Boolean = false) {
         pinHash = pin?.let(::hash)
         pinSet = pinHash != null
         pinArrows = pin != null && arrows
-        unlockedUntil = if (pin != null) SystemClock.elapsedRealtime() + UNLOCK_MS else 0L
+        // Locked from the start: a parent who sets the PIN and hands the remote over expects it
+        // to hold at once, not after the next Home press (issue #718).
+        unlockedUntil = 0L
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putString("pin_hash", pinHash); putBoolean("pin_arrows", pinArrows) }
     }
 
@@ -214,6 +321,12 @@ object AerialSettings {
     fun chooseOneRowHome(on: Boolean) {
         oneRowHome = on
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean("one_row_home", on) }
+    }
+
+    fun chooseHomeColumns(columns: Int) {
+        if (columns !in HOME_COLUMNS) return
+        chosenColumns = columns
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putInt("home_columns", columns) }
     }
 
     fun choosePeekNextRow(on: Boolean) {
@@ -241,9 +354,45 @@ object AerialSettings {
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean("large_clock", on) }
     }
 
+    fun choosePhotoMinutes(minutes: Int) {
+        if (minutes !in PHOTO_MINUTES) return
+        photoMinutes = minutes
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putInt("photo_minutes", minutes) }
+    }
+
+    fun chooseHomeLocked(on: Boolean) {
+        homeLocked = on
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean("home_locked", on) }
+    }
+
+    fun chooseClockHours(hours: ClockHours) {
+        clockHours = hours
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putString("clock_hours", hours.key) }
+    }
+
     fun chooseShowAllNames(on: Boolean) {
-        showAllNames = on
+        chosenAllNames = on
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean("show_all_names", on) }
+    }
+
+    fun chooseWallpaperAlwaysMoves(on: Boolean) {
+        wallpaperAlwaysMoves = on
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean("wallpaper_always_moves", on) }
+    }
+
+    fun chooseShowWeather(on: Boolean) {
+        showWeather = on
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean("show_weather", on) }
+    }
+
+    fun chooseScreensaverClock(on: Boolean) {
+        screensaverClock = on
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean("screensaver_clock", on) }
+    }
+
+    fun chooseScreensaverCaption(on: Boolean) {
+        screensaverCaption = on
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean("screensaver_caption", on) }
     }
 
     fun chooseBackStartsScreensaver(on: Boolean) {
@@ -262,6 +411,16 @@ object AerialSettings {
         GuardSetup.setSystemScreensaverOff(app, minutes == NEVER)
     }
 
+    fun chooseCecSwitch(on: Boolean) {
+        cecSwitch = on
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean("cec_switch", on) }
+    }
+
+    fun setSourceHidden(inputId: String, hidden: Boolean) {
+        hiddenSources = if (hidden) hiddenSources + inputId else hiddenSources - inputId
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putStringSet("hidden_sources", hiddenSources) }
+    }
+
     fun setPinned(inputId: String, pinned: Boolean) {
         pinnedSources = if (pinned) pinnedSources + inputId else pinnedSources - inputId
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putStringSet("pinned_sources", pinnedSources) }
@@ -274,7 +433,7 @@ object AerialSettings {
     }
 
     fun chooseFocusStyle(style: FocusStyle) {
-        focusStyle = style
+        chosenFocusStyle = style
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putString("focus_style", style.key) }
     }
 

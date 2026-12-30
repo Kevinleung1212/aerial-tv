@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Generate complete Traditional Chinese TV strings and localised phone UI for Aerial v1.47.
+"""Generate complete Traditional Chinese TV strings and localised phone UI for Aerial v2.39.
 
 Requires: pip install opencc-python-reimplemented==0.1.7
-All source string IDs and interpolation placeholders are preserved. Generated outputs
-are committed back to the fork by the GitHub Actions customization workflow.
+All source string IDs and interpolation placeholders are preserved. CI generates localized resources before building. CI does not push changes.
 """
 from pathlib import Path
 import json
@@ -62,6 +61,8 @@ def create_resources():
         ("values-zh-rMO", "s2hk", HK_USAGE),
         ("values-b+yue+Hant+HK", "s2hk", HK_USAGE),
         ("values-b+yue+Hant", "s2hk", HK_USAGE),
+        ("values-b+zh+Hant+HK", "s2hk", HK_USAGE),
+        ("values-b+zh+Hant+TW", "s2twp", TW_USAGE),
         ("values-zh-rTW", "s2twp", TW_USAGE),
         ("values-b+zh+Hant", "s2t", {}),
     ]
@@ -69,7 +70,7 @@ def create_resources():
         target = RES / folder / "strings.xml"
         target.parent.mkdir(exist_ok=True)
         result = convert(source, OpenCC(mode), usage)
-        if folder in ("values-zh-rHK", "values-zh-rMO", "values-b+yue+Hant+HK", "values-b+yue+Hant"):
+        if folder in ("values-zh-rHK", "values-zh-rMO", "values-b+yue+Hant+HK", "values-b+yue+Hant", "values-b+zh+Hant+HK"):
             cantonese = {
                 "cc_title": "控制中心",
                 "cc_inputs": "訊號來源",
@@ -96,8 +97,8 @@ def create_resources():
             for key, text in cantonese.items():
                 pattern = re.compile(r'(<string name="' + re.escape(key) + r'">)(.*?)(</string>)', re.DOTALL)
                 result, count = pattern.subn(lambda m: m.group(1) + text + m.group(3), result)
-                if count != 1:
-                    raise RuntimeError(f"Missing HK UI string: {key}")
+                if count > 1:
+                    raise RuntimeError(f"Duplicate HK UI string: {key}")
         target.write_text(result, encoding="utf-8")
         got = string_ids(target)
         if not needed.issubset(got):
@@ -110,7 +111,7 @@ def phone():
     html = HTML.read_text(encoding="utf-8")
     token = '"zh": ['
     if html.count(token) != 1:
-        raise RuntimeError("Unexpected phone language table in v1.47")
+        raise RuntimeError("Unexpected phone language table; upstream format changed")
     start = html.index(token) + len('"zh": ')
     decoder = json.JSONDecoder()
     zh, count = decoder.raw_decode(html[start:])

@@ -20,7 +20,16 @@ import app.orchard.tv.R
  * this too, so it stays as sharp as the text drawn live.
  */
 fun canvasDensity(metrics: android.util.DisplayMetrics): Float =
-    minOf(metrics.widthPixels, metrics.heightPixels * 16 / 9) / 960f
+    canvasDensity(metrics.widthPixels, metrics.heightPixels)
+
+/**
+ * The same whichever way up the window is: a box turned to portrait keeps the text and controls of
+ * its landscape. From the width alone a 1080×1920 window came to 1.125 where 1920×1080 is 2, so
+ * everything shrank there, but only when Aerial started or drew anew after the turn (HK1RBOX X50,
+ * issue #2093).
+ */
+fun canvasDensity(width: Int, height: Int): Float =
+    minOf(maxOf(width, height), minOf(width, height) * 16 / 9) / 960f
 
 /** tvOS dark appearance. Values follow Apple's system colors for the dark, elevated context. */
 object Palette {
@@ -35,6 +44,7 @@ object Palette {
     val Green = Color(0xFF30D158)
     val Orange = Color(0xFFFF9F0A)
     val Red = Color(0xFFFF453A)
+    val Blue = Color(0xFF0A84FF)
 
     /** tvOS draws a focused control as a near-white plate with dark content. */
     val Focus = Color(0xFFF5F5F7)
@@ -78,8 +88,17 @@ val InterDisplay = inter(32f)
 
 object Type {
     val Clock = TextStyle(
-        fontFamily = InterDisplay, fontWeight = FontWeight.W500,
-        fontSize = 104.sp, lineHeight = 104.sp, letterSpacing = (-0.02).em, color = Palette.Label,
+        fontFamily = InterDisplay, fontWeight = FontWeight.W700,
+        fontSize = 104.sp, letterSpacing = (-0.04).em, color = Palette.Label,
+    )
+    /** Over and under the large clock: the date, and the weather. */
+    val ClockDate = TextStyle(
+        fontFamily = InterDisplay, fontWeight = FontWeight.W600,
+        fontSize = 19.sp, letterSpacing = (-0.005).em, color = Palette.Label,
+    )
+    val ClockDetail = TextStyle(
+        fontFamily = InterText, fontWeight = FontWeight.W600,
+        fontSize = 16.sp, color = Palette.Label,
     )
     /**
      * The smaller clocks (Home's small clock, Control Center, the screensaver). Display cuts and

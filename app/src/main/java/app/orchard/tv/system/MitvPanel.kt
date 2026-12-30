@@ -1,7 +1,6 @@
 package app.orchard.tv.system
 
 import android.content.Context
-import android.os.Build
 import android.os.IBinder
 import android.os.Parcel
 import android.provider.Settings
@@ -17,8 +16,11 @@ import android.util.Log
  * settings app uses:
  *
  *  1. `ServiceManager.getService("TvService")` returns the `mitv.internal.ITvService` binder.
- *  2. `getAccessoryService("TvSettingService")` (transaction 80) returns the
- *     `mitv.impl.tv.ITvSettingManager` binder.
+ *  2. `getAccessoryService("TvSettingService")` returns the `mitv.impl.tv.ITvSettingManager`
+ *     binder. Its slot moves between firmwares: 80 on the ASTP0 build first verified, 81 on ASTP0
+ *     24.7.4.3982, where 80 is `getTvEventLogService()` (issue #1707, read from that firmware's
+ *     `mitvmiddlewareimpl.jar`). Both are tried and the answer is kept only when the returned binder
+ *     calls itself `ITvSettingManager`, so a slot that hands back some other service is never used.
  *  3. `getBacklightStatus()` (transaction 43) reads the panel, `setBacklightValue(int)` (transaction
  *     42) moves it, 1–100.
  *
@@ -42,7 +44,8 @@ object MitvPanel {
     private const val ITV_SERVICE = "mitv.internal.ITvService"
     private const val ITV_SETTING_MANAGER = "mitv.impl.tv.ITvSettingManager"
     private const val ACCESSORY_NAME = "TvSettingService"
-    private const val TX_GET_ACCESSORY_SERVICE = 80
+    /** `ITvService.getAccessoryService(String)` slots seen on MiTV firmwares, tried in order. */
+    private val TX_GET_ACCESSORY_SERVICE = intArrayOf(80, 81)
     private const val TX_GET_BACKLIGHT_VALUE = 43
     private const val TX_SET_BACKLIGHT_VALUE = 42
 
@@ -52,14 +55,8 @@ object MitvPanel {
     /** How far a reading may sit from the level the panel was moved to (the getter animates). */
     private const val PROBE_TOLERANCE = 2
 
-    /**
-     * Models that keep [SETTING] yet stay on the TV's own slider: MiTV-MFTP0 has a picture_backlight
-     * it does not honour (two owners write its panel, issues #284 and #335), and this path has not
-     * been tried on it. Move a model here if transaction 42 turns out not to move its panel.
-     */
-    private val UNTESTED_MODELS = setOf("MiTV-MFTP0", "MiTV_MFTP0")
 
-    private var verified: Boolean? = null
+    @Volatile private var verified: Boolean? = null
 
     /** True when this firmware keeps its panel level in [SETTING] instead of the AOSP brightness. */
     fun isAvailable(context: Context): Boolean =
@@ -77,8 +74,34 @@ object MitvPanel {
      */
     fun usable(context: Context): Boolean {
         verified?.let { return it }
+        // A box has no panel. Mi Box MiTV-AZFP0 keeps [SETTING] all the same, and after standby
+        // its TvService stopped answering: the lookup below never returned, and every refresh
+        // that read the brightness waited behind it (issue #892).
+        if (isBox()) return false.also { verified = it }
+        // One probe at a time: a binder call that hangs then holds one thread, not all of them.
+        if (!probing.compareAndSet(false, true)) return false
+        try {
+            return probe(context)
+        } finally {
+            probing.set(false)
+        }
+    }
+
+    private val probing = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** A set-top box (ro.build.characteristics stb or mbx). Here, not in SystemProbe: Lite shares this file. */
+    private fun isBox(): Boolean = runCatching {
+        Class.forName("android.os.SystemProperties").getMethod("get", String::class.java)
+            .invoke(null, "ro.build.characteristics") as String
+    }.getOrNull().orEmpty().let { "stb" in it || "mbx" in it }
+
+    private fun probe(context: Context): Boolean {
         val ok = run {
-            if (Build.MODEL in UNTESTED_MODELS) return@run false
+            // Models that keep [SETTING] yet stay on the TV's own slider: MiTV-MFTP0 has a
+            // picture_backlight it does not honour (issues #284 and #335), and this path has not
+            // been tried on it. A model whose panel transaction 42 turns out not to move goes into
+            // devices.json the same way.
+            if (DeviceProfile.current(context).ignoresPictureBacklight) return@run false
             if (!isAvailable(context)) return@run false
             val before = readSettled(context) ?: return@run false
             if (before !in 1..100) return@run false
@@ -89,15 +112,23 @@ object MitvPanel {
             val moved = readSettled(context)
             setDelta(context, -step)
             val restored = readSettled(context)
-            val ok = moved != null && restored != null &&
-                kotlin.math.abs(moved - (before + step)) <= PROBE_TOLERANCE &&
-                kotlin.math.abs(restored - before) <= PROBE_TOLERANCE
+            val ok = probeMatches(before, step, moved, restored)
             if (!ok) Log.w(TAG, "backlight transactions unverified ($before -> $moved -> $restored)")
             ok
         }
         verified = ok
         return ok
     }
+
+    /**
+     * Checks that the probe step actually moved the panel in the requested direction and returned
+     * near [before]. Checking tolerance alone would accept a no-op slot because `PROBE_STEP <= PROBE_TOLERANCE`.
+     */
+    internal fun probeMatches(before: Int, step: Int, moved: Int?, restored: Int?): Boolean =
+        moved != null && restored != null &&
+            moved != before && (moved - before) * step > 0 &&
+            kotlin.math.abs(moved - (before + step)) <= PROBE_TOLERANCE &&
+            kotlin.math.abs(restored - before) <= PROBE_TOLERANCE
 
     /**
      * Current panel level 1-100, as the firmware's `getBacklightStatus` reports it.
@@ -138,7 +169,7 @@ object MitvPanel {
             val reply = Parcel.obtain()
             try {
                 data.writeInterfaceToken(ITV_SETTING_MANAGER)
-                settingService.transact(TX_GET_BACKLIGHT_VALUE, data, reply, 0)
+                if (!settingService.transact(TX_GET_BACKLIGHT_VALUE, data, reply, 0)) return null
                 reply.readException()
                 reply.readInt()
             } finally {
@@ -176,7 +207,7 @@ object MitvPanel {
             try {
                 data.writeInterfaceToken(ITV_SETTING_MANAGER)
                 data.writeInt(delta)
-                settingService.transact(TX_SET_BACKLIGHT_VALUE, data, reply, 0)
+                if (!settingService.transact(TX_SET_BACKLIGHT_VALUE, data, reply, 0)) return
                 reply.readException()
             } finally {
                 reply.recycle()
@@ -197,19 +228,34 @@ object MitvPanel {
             Log.w(TAG, "TvService binder missing")
             return null
         }
-        return runCatching {
-            val data = Parcel.obtain()
-            val reply = Parcel.obtain()
-            try {
-                data.writeInterfaceToken(ITV_SERVICE)
-                data.writeString(ACCESSORY_NAME)
-                tvService.transact(TX_GET_ACCESSORY_SERVICE, data, reply, 0)
-                reply.readException()
-                reply.readStrongBinder()
-            } finally {
-                reply.recycle()
-                data.recycle()
+        accessorySlot?.let { return accessory(tvService, it) }
+        for (slot in TX_GET_ACCESSORY_SERVICE) {
+            val binder = accessory(tvService, slot) ?: continue
+            val descriptor = runCatching { binder.interfaceDescriptor }.getOrNull()
+            if (descriptor == ITV_SETTING_MANAGER) {
+                accessorySlot = slot
+                return binder
             }
-        }.onFailure { Log.w(TAG, "accessory lookup failed: $it") }.getOrNull()
+            Log.w(TAG, "getAccessoryService slot $slot returned $descriptor")
+        }
+        return null
     }
+
+    /** The `getAccessoryService` slot whose binder turned out to be `ITvSettingManager`. */
+    @Volatile private var accessorySlot: Int? = null
+
+    private fun accessory(tvService: IBinder, slot: Int): IBinder? = runCatching {
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(ITV_SERVICE)
+            data.writeString(ACCESSORY_NAME)
+            if (!tvService.transact(slot, data, reply, 0)) return null
+            reply.readException()
+            reply.readStrongBinder()
+        } finally {
+            reply.recycle()
+            data.recycle()
+        }
+    }.onFailure { Log.w(TAG, "accessory lookup ($slot) failed: $it") }.getOrNull()
 }

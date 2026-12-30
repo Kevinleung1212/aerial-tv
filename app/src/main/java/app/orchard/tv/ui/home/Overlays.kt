@@ -12,9 +12,9 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
@@ -44,10 +45,13 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,11 +70,16 @@ import app.orchard.tv.ui.components.consumeTaps
 import app.orchard.tv.ui.components.dismissOnTap
 import app.orchard.tv.ui.components.liquidGlass
 import app.orchard.tv.settings.AerialSettings
+import app.orchard.tv.ui.components.smoothBackground
+import app.orchard.tv.ui.components.smoothBorder
+import app.orchard.tv.ui.components.smoothCut
 import app.orchard.tv.ui.theme.Glyph
 import app.orchard.tv.ui.theme.GlyphIcon
 import app.orchard.tv.ui.theme.Motion
 import app.orchard.tv.ui.theme.Palette
 import app.orchard.tv.ui.theme.Type
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /** Keeps the last non-null value, so an overlay still has its content while it animates out. */
@@ -92,6 +101,8 @@ fun MenuRow(
     focusRequester: FocusRequester? = null,
     destructive: Boolean = false,
     trailing: String? = null,
+    /** A small dot before [trailing]: something new here (a new version). */
+    dot: Color? = null,
 ) {
     Pressable(onClick = onClick, focusRequester = focusRequester, focusedScale = 1.03f, modifier = modifier.fillMaxWidth()) { state ->
         val bg by animateColorAsState(
@@ -105,8 +116,7 @@ fun MenuRow(
         Row(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(bg)
+                .smoothBackground({ bg }, 12.dp)
                 .height(44.dp)
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -114,6 +124,7 @@ fun MenuRow(
         ) {
             GlyphIcon(glyph, fg, 18.dp)
             BasicText(text, style = Type.Body.copy(color = fg), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            if (dot != null) Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
             if (trailing != null) {
                 BasicText(
                     trailing,
@@ -162,26 +173,19 @@ fun AppMenu(
     val shownApp = rememberLatest(app) ?: return
     val shownAnchor = rememberLatest(anchor) ?: Rect.Zero
     val first = remember { FocusRequester() }
-    val density = LocalDensity.current
-    val screenH = LocalWindowInfo.current.containerSize.height.toFloat()
-    // Open below the tile when there is room for the whole menu, otherwise above it.
-    val below = shownAnchor.bottom + with(density) { 296.dp.toPx() } <= screenH
-    // The menu grows out of the tile's middle. A fixed point on the menu missed it once the menu
-    // was held inside the screen (the last column) or sat wider than the tile.
-    val screenW = LocalWindowInfo.current.containerSize.width.toFloat()
-    val originX = with(density) {
-        val menuW = MenuWidth.toPx()
-        val x = shownAnchor.left.coerceIn(24.dp.toPx(), (screenW - menuW - 24.dp.toPx()).coerceAtLeast(24.dp.toPx()))
-        ((shownAnchor.center.x - x) / menuW).coerceIn(0f, 1f)
-    }
-    val origin = TransformOrigin(originX, if (below) 0f else 1f)
+    var origin by remember { mutableStateOf(TransformOrigin.Center) }
+    val scroll = rememberScrollState()
     var page by remember(shownApp.key, visible) { mutableStateOf(MenuPage.Main) }
     val folder = shownApp.folder
     val holder = folders.firstOrNull { shownApp.key in it.apps }
+    // A look at the disk (and a hash, for an input): once per app, not on each recomposition of the
+    // menu as it grows in.
+    val customIcon = remember(shownApp.key, CustomIcons.version) { CustomIcons.has(shownApp.key) }
 
     BackHandler(enabled = visible) { if (page != MenuPage.Main) page = MenuPage.Main else onDismiss() }
     LaunchedEffect(visible, page) {
         if (visible) {
+            scroll.scrollTo(0)
             withFrameNanos { }
             runCatching { first.requestFocus() }
         }
@@ -193,11 +197,20 @@ fun AppMenu(
             // A tap beside the menu closes it, as Back does.
             .then(if (visible) Modifier.dismissOnTap(onDismiss) else Modifier)
             .layout { measurable, constraints ->
-                val p = measurable.measure(Constraints())
+                val margin = 24.dp.roundToPx()
+                val p = measurable.measure(Constraints(
+                    maxWidth = (constraints.maxWidth - margin * 2).coerceAtLeast(0),
+                    maxHeight = (constraints.maxHeight - margin * 2).coerceAtLeast(0),
+                ))
                 val gap = 18.dp.roundToPx()
-                val y = if (below) shownAnchor.bottom + gap else shownAnchor.top - gap - p.height
-                val x = shownAnchor.left.coerceIn(24.dp.toPx(), constraints.maxWidth - p.width - 24.dp.toPx())
-                layout(constraints.maxWidth, constraints.maxHeight) { p.place(x.roundToInt(), y.roundToInt().coerceAtLeast(24.dp.roundToPx())) }
+                // Submenus have different heights; place the measured menu inside the canvas (#1097).
+                val below = shownAnchor.bottom + gap + p.height <= constraints.maxHeight - margin
+                val y = (if (below) shownAnchor.bottom + gap else shownAnchor.top - gap - p.height)
+                    .roundToInt().coerceIn(margin, (constraints.maxHeight - margin - p.height).coerceAtLeast(margin))
+                val x = shownAnchor.left.roundToInt()
+                    .coerceIn(margin, (constraints.maxWidth - margin - p.width).coerceAtLeast(margin))
+                origin = TransformOrigin(((shownAnchor.center.x - x) / p.width.coerceAtLeast(1)).coerceIn(0f, 1f), if (below) 0f else 1f)
+                layout(constraints.maxWidth, constraints.maxHeight) { p.place(x, y) }
             },
     ) {
         AnimatedVisibility(
@@ -210,6 +223,7 @@ fun AppMenu(
                     .width(MenuWidth)
                     .consumeTaps()
                     .liquidGlass(20.dp)
+                    .verticalScroll(scroll)
                     .padding(8.dp),
             ) {
                 val title = when (page) {
@@ -230,23 +244,21 @@ fun AppMenu(
                             MenuRow(Glyph.Folder, stringResource(R.string.menu_ungroup), { onUngroup(folder.id) })
                         }
                         else -> {
-                            if (inFolder) {
-                                MenuRow(Glyph.Folder, stringResource(R.string.menu_out_of_folder), { onOutOfFolder(shownApp.key) }, focusRequester = first)
-                            } else {
-                                MenuRow(Glyph.Move, stringResource(R.string.menu_move), { onMove(shownApp.key) }, focusRequester = first)
-                            }
+                            // In a folder too: its apps keep an order of their own (issue #1344).
+                            MenuRow(Glyph.Move, stringResource(R.string.menu_move), { onMove(shownApp.key) }, focusRequester = first)
+                            if (inFolder) MenuRow(Glyph.Folder, stringResource(R.string.menu_out_of_folder), { onOutOfFolder(shownApp.key) })
                             MenuRow(Glyph.Folder, stringResource(R.string.menu_to_folder), { page = MenuPage.Folders }, trailing = "›")
                             if (shownApp.source != null) {
                                 // A pinned TV input: no app info or uninstall, and "remove" unpins it.
                                 MenuRow(Glyph.Input, stringResource(R.string.menu_source_device), { page = MenuPage.Device }, trailing = "›")
-                                if (CustomIcons.has(shownApp.key)) {
+                                if (customIcon) {
                                     MenuRow(Glyph.Photo, stringResource(R.string.menu_reset_icon), { onResetIcon(shownApp.key) })
                                 }
                                 MenuRow(Glyph.EyeSlash, stringResource(R.string.menu_unpin_source), { onUnpin(shownApp.key) })
                             } else {
                                 MenuRow(Glyph.EyeSlash, stringResource(R.string.menu_hide), { onHide(shownApp.key) })
                                 // A picture chosen on the phone page; changing it is done there.
-                                if (CustomIcons.has(shownApp.key)) {
+                                if (customIcon) {
                                     MenuRow(Glyph.Photo, stringResource(R.string.menu_reset_icon), { onResetIcon(shownApp.key) })
                                 }
                                 if (shownApp.shortcut == null) MenuRow(Glyph.Info, stringResource(R.string.menu_info), { onInfo(shownApp.key) })
@@ -277,16 +289,14 @@ fun AppMenu(
                         val source = shownApp.source
                         val current = source?.let { SourceLooks.of(it.id)?.device }
                         val choices = listOfNotNull(current) + listOf(null) + SourceDevice.entries.filter { it != current }
-                        Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
-                            choices.forEachIndexed { i, device ->
-                                MenuRow(
-                                    if (device == current) Glyph.Check else Glyph.Input,
-                                    device?.let { stringResource(it.label) } ?: (source?.label ?: ""),
-                                    { source?.let { onSourceDevice(it.id, device) } },
-                                    focusRequester = if (i == 0) first else null,
-                                    trailing = if (device == null) stringResource(R.string.menu_source_plain) else null,
-                                )
-                            }
+                        choices.forEachIndexed { i, device ->
+                            MenuRow(
+                                if (device == current) Glyph.Check else Glyph.Input,
+                                device?.let { stringResource(it.label) } ?: (source?.label ?: ""),
+                                { source?.let { onSourceDevice(it.id, device) } },
+                                focusRequester = if (i == 0) first else null,
+                                trailing = if (device == null) stringResource(R.string.menu_source_plain) else null,
+                            )
                         }
                     }
                     MenuPage.Rename -> {
@@ -307,15 +317,27 @@ fun AppMenu(
     }
 }
 
+private val MiniCorner = 10.dp
+
 /** A small, flat copy of a tile for lists. */
 @Composable
 fun MiniTile(app: AppEntry, focused: Boolean, modifier: Modifier = Modifier) {
+    // As AppTile: the artwork cut to the continuous outline once, in the background, and until then
+    // drawn as it is inside the layer's plain rounded clip, which holds the outline.
+    var px by remember { mutableStateOf(IntSize.Zero) }
+    val corner = with(LocalDensity.current) { MiniCorner.toPx() }
+    val face by produceState<ImageBitmap?>(null, app.art.back, px) {
+        if (px.width > 0 && px.height > 0) {
+            value = withContext(Dispatchers.Default) { smoothCut(app.art.back.asAndroidBitmap(), px.width, px.height, corner).asImageBitmap() }
+        }
+    }
     Canvas(
         modifier
-            .clip(RoundedCornerShape(10.dp))
-            .border(if (focused) 2.dp else 1.dp, if (focused) Palette.Focus else Palette.Hairline, RoundedCornerShape(10.dp)),
+            .onSizeChanged { px = it }
+            .clip(RoundedCornerShape(MiniCorner))
+            .smoothBorder(if (focused) 2.dp else 1.dp, if (focused) Palette.Focus else Palette.Hairline, MiniCorner),
     ) {
-        drawImage(app.art.back, dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()), filterQuality = FilterQuality.Medium)
+        drawImage(face ?: app.art.back, dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()), filterQuality = FilterQuality.Medium)
         app.art.fore?.let {
             val at = app.art.foreAt
             drawImage(
@@ -405,7 +427,7 @@ fun HiddenAppsSheet(
  * .notify): glass, like the menus, falling in from the top edge.
  */
 @Composable
-fun NoticeBanner(text: String?, modifier: Modifier = Modifier) {
+fun NoticeBanner(text: String?, modifier: Modifier = Modifier, glyph: Glyph = Glyph.Power) {
     val shown = rememberLatest(text) ?: return
     AnimatedVisibility(
         visible = text != null,
@@ -421,7 +443,7 @@ fun NoticeBanner(text: String?, modifier: Modifier = Modifier) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            GlyphIcon(Glyph.Power, Palette.Label, 16.dp)
+            GlyphIcon(glyph, Palette.Label, 16.dp)
             BasicText(shown, style = Type.Callout.copy(color = Palette.Label), maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
