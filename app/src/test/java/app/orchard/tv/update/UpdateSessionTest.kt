@@ -82,6 +82,15 @@ class UpdateSessionTest {
 
     @Test
     fun downloadAndCommitDoNotClaimTheInstallerIsAlreadyVisible() {
+        // This fork blocks the official updater. Assert that it never opens an
+        // installer session, rather than exercising the upstream enabled path.
+        if (!Updates.canInstall(app)) {
+            Updates.install(app)
+            assertEquals(Updates.Install.Idle, Updates.install)
+            assertEquals(0, installer.mySessions.size)
+            assertNull(shadowOf(app).nextStartedActivity)
+            return
+        }
         shadowOf(app.packageManager).setCanRequestPackageInstalls(true)
         val cert = UpdateSignerTest.certFromResource("update-tls/system-leaf.pem")
         UpdateSignerTest.installSelfSigners(app, cert)
